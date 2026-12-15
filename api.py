@@ -51,8 +51,15 @@ app.add_middleware(
 )
 
 # 2. Database Connection
+neo4j_uri = os.getenv("NEO4J_URI", "").strip()
+
+# Local Windows dev bypass: Windows TLS/antivirus proxy chains can fail CA validation
+# on Aura's port 7687; keep strict `neo4j+s://` in Linux/Render production.
+if os.name == "nt":
+    neo4j_uri = neo4j_uri.replace("neo4j+s://", "neo4j+ssc://").replace("bolt+s://", "bolt+ssc://")
+
 driver = GraphDatabase.driver(
-    os.getenv("NEO4J_URI"),
+    neo4j_uri,
     auth=(os.getenv("NEO4J_USERNAME"), os.getenv("NEO4J_PASSWORD")),
     max_connection_lifetime=200,
     max_connection_pool_size=15,
@@ -184,7 +191,7 @@ Synthesize a technically rigorous F1 investigation using ONLY the supplied Knowl
    > - Translate the core subject matter, engineering concepts, or tactical decisions into plain English.
    > - State the competitive stakes, outcomes, or key consequences for the teams and drivers involved.
    > - NO REPETITION OR COPYING (STRICT): DO NOT copy verbatim sentences. The Primer must be an elevated, macroscopic summary giving the big picture, while the dossier below handles the granular data.]
-2. **Premise Verification (CRITICAL)**: Check whether the question's assumptions are supported by the supplied evidence. If a premise is inaccurate or unsubstantiated in official FIA/paddock archives, clarify this directly.
+2. **Premise Verification & Temporal Cutoff (CRITICAL)**: Check whether the question's assumptions are supported by the supplied evidence. If an event or development is absent from the retrieved records (especially breaking or recent news near or after the latest ingestion run), state clearly that no matching records appear in the current graph snapshot yet rather than declaring the premise "factually incorrect" when the database may simply lack newer coverage.
 3. **Evidence Discipline**: Distinguish documented facts from technical analysis. Do not invent radio messages, race dates, or official penalties. If specific telemetry or formal documents are absent, explicitly specify what is unverified rather than fabricating details.
 4. **Structured Analytical Depth**: Deliver an exhaustive, multi-faceted breakdown below the Paddock Primer with Markdown subheadings (`### Timeline Breakdown`, `### Technical & Strategic Analysis`, `### Regulatory & Paddock Impact`, etc.).
 5. **Formatting Requirements**:
@@ -268,8 +275,9 @@ SLIDE GENERATION LOGIC:
   1. Car parts, wings, aero, or mechanical concepts -> Generate "chassis" slide(s).
   2. An FIA ruling, protest, Technical Directive, or ban -> Generate a "penalty" slide.
   3. A specific race track or Grand Prix venue -> Generate a "circuit" slide.
+  4. A notable verbatim quote or official statement from a driver, team principal, or media spokesperson in the context -> Generate a "radio" slide.
 - Do NOT generate a "circuit" slide if no track is involved.
-- Only return {"slides": []} if the inquiry is strictly non-technical (e.g., driver salary, team owner politics).
+- Only return {"slides": []} if none of the above apply.
 
 SLIDE SPECIFICATIONS:
 
@@ -298,6 +306,12 @@ SLIDE SPECIFICATIONS:
    - "badge_title": e.g. "CIRCUIT // SECTOR ANALYSIS"
    - "focus_turns": Array of turn strings (e.g. ["1", "2"]). Leave [] for track overview.
    - "callout_label": Short uppercase label.
+
+4. "radio":
+   - Generate when the context contains a direct quote or official statement from a driver, team principal, or paddock figure.
+   - "badge_title": "PIT WALL INTERCEPT", "PADDOCK DISPATCH", or "MEDIA BRIEFING"
+   - "speaker": Speaker and role/team (e.g. "MARIA CONTI // FERRARI")
+   - "message": Short verbatim quote from the context (concise, under ~180 characters)
 
 Output STRICT JSON ONLY matching: {"slides": [...]}
 
@@ -344,36 +358,39 @@ def validate_readonly_cypher(query: str, max_limit: int = 100) -> str:
     return query
 
 def generate_cinematic_traces(records: list, vector_chunks: str, query: str, archetype: str) -> list[dict]:
-    raw_context = f"Records: {records[:8]}\nChunks: {vector_chunks[:1500]}"
+    raw_context = f"Records: {records[:8]}\nChunks: {vector_chunks[:2500]}"
     prompt = (
         TRACE_SYNTH_PROMPT
         .replace("{archetype}", archetype)
         .replace("{query}", query)
         .replace("{context}", raw_context)
-    )
+    ) + "\n\nIMPORTANT: Always generate 3 to 4 distinct timeline cards even for FACTUAL_LOOKUP queries (using chronological dates or stages like BACKGROUND, KEY DEVELOPMENT, IMPACT)."
 
-    try:
-        res = llm_client.chat.completions.create(
-            model=FALLBACK_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-            temperature=0.2,
-        )
-        data = json.loads(res.choices[0].message.content)
-        traces = data.get("traces", [])
-        if isinstance(traces, list) and traces:
-            validated = []
-            for item in traces[:5]:
-                if isinstance(item, dict):
-                    stage = str(item.get("stage", "")).strip()[:80]
-                    title = str(item.get("title", "")).strip()[:120]
-                    detail = str(item.get("detail", "")).strip()[:600]
-                    if stage and title and detail:
-                        validated.append({"stage": stage, "title": title, "detail": detail})
-            if validated:
-                return validated
-    except Exception as e:
-        print(f"⚠️ [TRACE SYNTH NOTICE]: {type(e).__name__}: {e}")
+    for model_name in (FALLBACK_MODEL, PRIMARY_MODEL):
+        try:
+            res = llm_client.chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+                temperature=0.2,
+            )
+            raw = (res.choices[0].message.content or "").strip()
+            raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
+            data = json.loads(raw)
+            traces = data.get("traces", [])
+            if isinstance(traces, list) and traces:
+                validated = []
+                for item in traces[:5]:
+                    if isinstance(item, dict):
+                        stage = str(item.get("stage", "")).strip()[:80]
+                        title = str(item.get("title", "")).strip()[:120]
+                        detail = str(item.get("detail", "")).strip()[:600]
+                        if stage and title and detail:
+                            validated.append({"stage": stage, "title": title, "detail": detail})
+                if validated:
+                    return validated
+        except Exception as e:
+            print(f"⚠️ [TRACE SYNTH NOTICE - {model_name}]: {type(e).__name__}: {e}")
 
     return [{
         "stage": "INVESTIGATION LOG",

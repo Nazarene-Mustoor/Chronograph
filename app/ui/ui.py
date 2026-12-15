@@ -63,6 +63,7 @@ class State(rx.State):
     archetype: str = ""
     loading: bool = False
     answer_expanded: bool = False
+    last_updated_timestamp: str = "Knowledge Graph Sync Pending..."
 
     # Carousel HUD State
     is_canvas_open: bool = True
@@ -94,6 +95,27 @@ class State(rx.State):
     trace_nodes: list[TraceNode] = []
     selected_node: TraceNode | None = None
     
+    @rx.event(background=True)
+    async def fetch_last_ingestion(self):
+        from datetime import datetime, timezone
+
+        try:
+            url = "https://api.github.com/repos/Nazarene-Mustoor/Chronograph/actions/runs"
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                resp = await client.get(url, params={"status": "success", "per_page": 1})
+                data = resp.json()
+
+            runs = data.get("workflow_runs", [])
+            if runs:
+                raw_ts = runs[0].get("updated_at") or runs[0].get("created_at", "")
+                if raw_ts:
+                    utc_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+                    formatted = f"GRAPH UPDATED · {utc_dt.strftime('%b %d, %H:%M')} UTC"
+                    async with self:
+                        self.last_updated_timestamp = formatted
+        except Exception:
+            pass
+
     @rx.var
     def queries_remaining(self) -> int:
         if self.is_dev:
@@ -523,7 +545,7 @@ class State(rx.State):
             pass
 
         # 3. Start background live sync across tabs
-        return State.poll_queue_updates
+        return [State.poll_queue_updates, State.fetch_last_ingestion]
 
     @rx.event(background=True)
     async def poll_queue_updates(self):
@@ -1476,6 +1498,46 @@ def index() -> rx.Component:
                     align="center",
                     spacing="3",
                 ),
+                rx.hover_card.root(
+                        rx.hover_card.trigger(
+                            rx.hstack(
+                                rx.text(
+                                    State.last_updated_timestamp,
+                                    font_size="0.65rem",
+                                    font_family="monospace",
+                                    color="#888888",
+                                    letter_spacing="0.06em",
+                                    cursor="help",
+                                    _hover={"color": "#cccccc"},
+                                ),
+                                rx.text(
+                                    "ⓘ",
+                                    font_size="0.7rem",
+                                    color="#666666",
+                                    cursor="help",
+                                ),
+                                spacing="1",
+                                align="center",
+                            ),
+                        ),
+                        rx.hover_card.content(
+                            rx.text(
+                                "Knowledge graph updates via scheduled ingestion runs. Breaking F1 news from the last few hours may not be indexed yet.",
+                                font_size="0.72rem",
+                                line_height="1.45",
+                                color="#cccccc",
+                            ),
+                            max_width="240px",
+                            padding="0.65rem 0.8rem",
+                            background="rgba(18, 18, 18, 0.95)",
+                            backdrop_filter="blur(10px)",
+                            border="1px solid #282828",
+                            border_radius="6px",
+                            box_shadow="0 6px 20px rgba(0, 0, 0, 0.6)",
+                            side="bottom",
+                            align="center",
+                        ),
+                    ),
                 rx.badge(
                     "TEMPORAL GRAPHRAG ENGINE",
                     color_scheme="ruby",
